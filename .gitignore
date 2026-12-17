@@ -1,2 +1,6 @@
 node_modules
-/lib
+dist
+coverage
+demo.html
+.DS_Store
+*.log

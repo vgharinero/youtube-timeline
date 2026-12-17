@@ -1,100 +1,105 @@
-import axios from 'axios';
+import { composeTimeline } from './image.js';
+import { evenlyDistributedElements, getFramesDetails, selectStoryboardLevel } from './storyboard.js';
+import {
+  Base64Image,
+  FrameDetails,
+  StoryboardLevel,
+  StoryboardQuality,
+  Timeline,
+  TimelineFormat,
+  TimelineOptions,
+  YouTubeTimelineError,
+  YouTubeTimelineErrorCode,
+} from './types.js';
+import { extractVideoId, fetchStoryboardSpec, parseStoryboardSpec } from './youtube.js';
 
-import * as ytdl from 'ytdl-core';
-import * as sharp from 'sharp';
+const VALID_QUALITIES = new Set<StoryboardQuality>(['low', 'medium', 'high', 'highest']);
+const VALID_FORMATS = new Set<TimelineFormat>(['jpeg', 'png', 'webp']);
 
-import mergeBase64 = require('merge-base64');
+/**
+ * Generates a horizontal timeline preview image composed of evenly distributed
+ * storyboard frames from a YouTube video.
+ *
+ * @param url - A YouTube video URL (watch, youtu.be, shorts, embed, live) or 11-character video ID.
+ * @param quality - Desired storyboard resolution tier (`'low'`, `'medium'`, `'high'`, or `'highest'`). Defaults to `'high'`.
+ * @param quantity - Number of evenly spaced frames to include in the timeline. Defaults to `5`. Returns `undefined` when `<= 0`.
+ * @param options - Optional output format, compression quality, data URI prefix, AbortSignal, or custom `fetch`.
+ * @returns A base64-encoded image string (or data URI when `options.dataUri` is `true`), or `undefined` if `quantity <= 0`.
+ */
+export async function getTimeline(
+  url: string,
+  quality: StoryboardQuality = 'high',
+  quantity = 5,
+  options: TimelineOptions = {},
+): Promise<Timeline> {
+  if (typeof quantity !== 'number' || Number.isNaN(quantity) || !Number.isFinite(quantity)) {
+    throw new YouTubeTimelineError('INVALID_ARGUMENT', `Quantity must be a finite number, received: ${quantity}.`);
+  }
 
-type Base64Image = string;
+  const frameCount = Math.floor(quantity);
+  if (frameCount <= 0) {
+    return undefined;
+  }
 
-type FrameDetails = {
-  url: string;
-  x: number;
-  y: number;
-};
+  if (!VALID_QUALITIES.has(quality)) {
+    throw new YouTubeTimelineError(
+      'INVALID_ARGUMENT',
+      `Invalid quality "${String(quality)}". Expected one of: low, medium, high, highest.`,
+    );
+  }
 
-type CropSettings = {
-  width: number;
-  height: number;
-  left: number;
-  top: number;
-};
+  if (options.format !== undefined && !VALID_FORMATS.has(options.format)) {
+    throw new YouTubeTimelineError(
+      'INVALID_ARGUMENT',
+      `Invalid format "${String(options.format)}". Expected one of: jpeg, png, webp.`,
+    );
+  }
 
-type StoryboardQuality = 'low' | 'medium' | 'high';
+  if (
+    options.imageQuality !== undefined &&
+    (typeof options.imageQuality !== 'number' ||
+      !Number.isFinite(options.imageQuality) ||
+      options.imageQuality < 1 ||
+      options.imageQuality > 100)
+  ) {
+    throw new YouTubeTimelineError(
+      'INVALID_ARGUMENT',
+      `imageQuality must be a number between 1 and 100, received: ${String(options.imageQuality)}.`,
+    );
+  }
 
-type Timeline = Base64Image | undefined;
-
-const parseStoryboardQuality = (quality: StoryboardQuality) => {
-  const qualityNumber = {
-    low: 0,
-    medium: 1,
-    high: 2,
-  };
-  return qualityNumber[quality];
-};
-
-const evenlyDistributedElements = <T>(array: T[], quantity: number) => {
-  if (quantity === 0) return [];
-  if (quantity >= array.length) return [...array];
-
-  const interval = array.length / quantity;
-  return Array.from({ length: quantity }, (_, i) => array[Math.floor(i * interval + interval / 2)]);
-};
-
-const getFramesDetails = (
-  quantity: number,
-  templateUrl: string,
-  thumbnailCount: number,
-  thumbnailWidth: number,
-  thumbnailHeight: number,
-): FrameDetails[] => {
-  const COLUMNS = 5;
-  const ROWS = 5;
-
-  const selectedFrames = evenlyDistributedElements(
-    Array.from({ length: thumbnailCount }).map((_, i) => i),
-    quantity,
-  );
-
-  return selectedFrames.map((frameIndex) => {
-    const storyboardIndex = Math.floor(frameIndex / (COLUMNS * ROWS));
-    const url = templateUrl.replace('$M', String(storyboardIndex));
-
-    const thumbnailIndex = frameIndex - storyboardIndex * (COLUMNS * ROWS);
-    const x = (thumbnailIndex % COLUMNS) * thumbnailWidth;
-    const y = Math.floor(thumbnailIndex / ROWS) * thumbnailHeight;
-
-    return { url, x, y };
+  const videoId = extractVideoId(url);
+  const spec = await fetchStoryboardSpec(videoId, {
+    fetch: options.fetch,
+    signal: options.signal,
   });
-};
+  const levels = parseStoryboardSpec(spec);
+  const selectedLevel = selectStoryboardLevel(levels, quality);
+  const frames = getFramesDetails(frameCount, selectedLevel);
 
-const cropImage = async (url: string, cropSettings: CropSettings): Promise<Base64Image> => {
-  const imageResponse = await axios({ url, responseType: 'arraybuffer' });
-  const buffer = Buffer.from(imageResponse.data, 'binary');
-  return (await sharp(buffer).extract(cropSettings).toFormat('jpeg').toBuffer()).toString('base64');
-};
-
-const mergeImages = async (images: Base64Image[]): Promise<Base64Image> => await mergeBase64(images);
-
-const getTimeline = async (url: string, quality: StoryboardQuality, quantity: number): Promise<Timeline> => {
-  if (quantity <= 0) return undefined;
-
-  const videoData = await ytdl.getInfo(url);
-  const qualityNumber = parseStoryboardQuality(quality);
-
-  const { templateUrl, thumbnailCount, thumbnailHeight, thumbnailWidth } =
-    videoData.videoDetails.storyboards[qualityNumber];
-  const framesDetails = getFramesDetails(quantity, templateUrl, thumbnailCount, thumbnailWidth, thumbnailHeight);
-
-  const frames = await Promise.all(
-    framesDetails.map(
-      async (frame) =>
-        await cropImage(frame.url, { width: thumbnailWidth, height: thumbnailHeight, left: frame.x, top: frame.y }),
-    ),
-  );
-  const timeline = await mergeImages(frames);
-
-  return timeline;
-};
+  return composeTimeline(frames, options);
+}
 
 export default getTimeline;
+
+export {
+  composeTimeline,
+  evenlyDistributedElements,
+  extractVideoId,
+  fetchStoryboardSpec,
+  getFramesDetails,
+  parseStoryboardSpec,
+  selectStoryboardLevel,
+  YouTubeTimelineError,
+};
+
+export type {
+  Base64Image,
+  FrameDetails,
+  StoryboardLevel,
+  StoryboardQuality,
+  Timeline,
+  TimelineFormat,
+  TimelineOptions,
+  YouTubeTimelineErrorCode,
+};
